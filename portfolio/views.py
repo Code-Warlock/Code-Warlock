@@ -1,95 +1,85 @@
-from django.shortcuts import render, redirect,get_object_or_404
 from django.contrib import messages
-from .models import Profile, Skill, Project, Experience, ContactMessage,BlogPost,  Education, Award,BlogComment
-from django.http import HttpResponseRedirect,HttpResponse,JsonResponse
-from django.views.decorators.http import require_POST
-from django.urls import reverse
+from django.db.models import F
+from django.http import HttpResponse, HttpResponseRedirect, JsonResponse
+from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import get_template
+from django.urls import reverse
+from django.views.decorators.http import require_POST
+from django.views.generic import DetailView, ListView
 from xhtml2pdf import pisa
-from django.views.generic import ListView, DetailView
+
 from .forms import CommentForm
+from .models import (
+    Award,
+    BlogPost,
+    ContactMessage,
+    Education,
+    Experience,
+    Profile,
+    Project,
+    Skill,
+)
+
+
+def healthz(request):
+    return HttpResponse('ok', content_type='text/plain')
+
 
 def home(request):
     if request.method == 'POST':
-        name = request.POST.get('name')
-        email = request.POST.get('email')
-        subject = request.POST.get('subject')
-        message = request.POST.get('message')
-
-
         ContactMessage.objects.create(
-            name=name, 
-            email=email, 
-            subject=subject, 
-            message=message
+            name=request.POST.get('name'),
+            email=request.POST.get('email'),
+            subject=request.POST.get('subject'),
+            message=request.POST.get('message'),
         )
         messages.success(request, 'Message received! I will get back to you shortly.')
         return HttpResponseRedirect(reverse('home') + '#contact')
 
-    profile = Profile.objects.first()
-    skills = Skill.objects.all()
-    projects = Project.objects.all()
-    experiences = Experience.objects.all()
-    posts = BlogPost.objects.all()[:3]
-    education = Education.objects.all()
-    awards = Award.objects.all()
-    
     context = {
-        'profile': profile,
-        'skills': skills,
-        'projects': projects,
-        'experiences': experiences, 
-        'posts': posts,
-        'education': education,
-        'awards': awards
+        'profile': Profile.objects.first(),
+        'skills': Skill.objects.all(),
+        'projects': Project.objects.all(),
+        'experiences': Experience.objects.all(),
+        
+        'posts': BlogPost.objects.defer('content').order_by('-published_date')[:3],
+        'education': Education.objects.all(),
+        'awards': Award.objects.all(),
     }
     return render(request, 'home.html', context)
 
-def resume(request):
-   
-    profile = Profile.objects.first()
-    experiences = Experience.objects.all()
-    education = Education.objects.all()
-    skills = Skill.objects.all()
-    awards = Award.objects.all()
 
+def resume(request):
+    profile = Profile.objects.first()
     context = {
         'profile': profile,
-        'experiences': experiences,
-        'education': education,
-        'skills': skills,
-        'awards': awards,
+        'experiences': Experience.objects.all(),
+        'education': Education.objects.all(),
+        'skills': Skill.objects.all(),
+        'awards': Award.objects.all(),
     }
 
-   
-    template_path = 'resume_pdf.html'
-    template = get_template(template_path)
-    html = template.render(context)
-
-   
+    html = get_template('resume_pdf.html').render(context)
     response = HttpResponse(content_type='application/pdf')
-   
     response['Content-Disposition'] = f'attachment; filename="{profile.name}_Resume.pdf"'
 
-    pisa_status = pisa.CreatePDF(
-       html, dest=response
-    )
-
+    pisa_status = pisa.CreatePDF(html, dest=response)
     if pisa_status.err:
-       return HttpResponse('We had some errors <pre>' + html + '</pre>')
+        return HttpResponse('We had some errors <pre>' + html + '</pre>')
     return response
+
 
 class BlogListView(ListView):
     model = BlogPost
     template_name = 'blog_list.html'
     context_object_name = 'posts'
-    ordering = ['-published_date']
+    queryset = BlogPost.objects.defer('content').order_by('-published_date')
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        # We need this so the Navbar/Footer still works
         context['profile'] = Profile.objects.first()
         return context
+
 
 class BlogDetailView(DetailView):
     model = BlogPost
@@ -98,40 +88,34 @@ class BlogDetailView(DetailView):
 
     def get_object(self, queryset=None):
         obj = super().get_object(queryset)
-        
-        
+
         session_key = f'viewed_post_{obj.id}'
         if not self.request.session.get(session_key, False):
+            
+            BlogPost.objects.filter(pk=obj.pk).update(views=F('views') + 1)
             obj.views += 1
-            obj.save()
-            self.request.session[session_key] = True 
+            self.request.session[session_key] = True
         return obj
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         context['profile'] = Profile.objects.first()
-        
-       
         context['form'] = CommentForm()
-        
-        
-        session_key = f'liked_post_{self.object.id}'
-        context['has_liked'] = self.request.session.get(session_key, False)
-        
+        context['has_liked'] = self.request.session.get(
+            f'liked_post_{self.object.id}', False
+        )
         return context
 
-    
     def post(self, request, *args, **kwargs):
         self.object = self.get_object()
         form = CommentForm(request.POST)
-        
+
         if form.is_valid():
             comment = form.save(commit=False)
             comment.post = self.object
             comment.save()
             return redirect('blog_detail', slug=self.object.slug)
-        
-        
+
         context = self.get_context_data(object=self.object)
         context['form'] = form
         return self.render_to_response(context)
@@ -139,19 +123,18 @@ class BlogDetailView(DetailView):
 
 @require_POST
 def like_post(request, slug):
-    post = get_object_or_404(BlogPost, slug=slug)
-    session_key = f'liked_post_{post.id}'
     
+    post = get_object_or_404(BlogPost.objects.only('id', 'likes'), slug=slug)
+    session_key = f'liked_post_{post.id}'
+
     if not request.session.get(session_key, False):
-        post.likes += 1
-        post.save()
+        BlogPost.objects.filter(pk=post.pk).update(likes=F('likes') + 1)
         request.session[session_key] = True
         liked = True
     else:
-        if post.likes > 0: 
-            post.likes -= 1
-        post.save()
-        del request.session[session_key]
+        BlogPost.objects.filter(pk=post.pk, likes__gt=0).update(likes=F('likes') - 1)
+        request.session.pop(session_key, None)
         liked = False
 
+    post.refresh_from_db(fields=['likes'])
     return JsonResponse({'liked': liked, 'count': post.likes})
